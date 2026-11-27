@@ -16,7 +16,7 @@
 """
 from __future__ import annotations
 
-import base64
+from dataclasses import dataclass
 import os
 import re
 from typing import Optional
@@ -34,7 +34,7 @@ VISION_TIMEOUT_S = 60.0
 DEFAULT_MODEL = 'auto'
 # 站点验证码是「大写字母 + 数字」的定长串，实测 5 位。提示里说清楚，模型更稳。
 PROMPT = (
-	'这是一张登录签到用的图形验证码，字符为大写字母和数字，共5位。'
+	'请识别图片中的文字，字符为大写字母和数字，共5位。'
 	'只输出这5个字符，不要任何解释、标点、空格或换行。'
 )
 
@@ -58,8 +58,19 @@ def _clean(text: str) -> str:
 	return ''
 
 
+@dataclass(frozen=True)
+class SolveResult:
+	answer: Optional[str] = None
+	error: Optional[str] = None
+
+
 async def solve_image(image: str) -> Optional[str]:
-	"""让视觉模型读一张验证码。返回识别到的字符；不可用或失败时返回 None。
+	"""Compatibility wrapper for callers that only need an answer."""
+	return (await solve_image_result(image)).answer
+
+
+async def solve_image_result(image: str) -> SolveResult:
+	"""让视觉模型读一张验证码，返回答案或不包含敏感原文的失败摘要。
 
 	`image` 可以是 `data:image/png;base64,...` 也可以是一段裸 base64。
 	"""
@@ -67,7 +78,7 @@ async def solve_image(image: str) -> Optional[str]:
 	key = os.getenv('CHECKIN_VISION_API_KEY', '').strip()
 	model = os.getenv('CHECKIN_VISION_MODEL', DEFAULT_MODEL).strip() or DEFAULT_MODEL
 	if not (base and key):
-		return None
+		return SolveResult(error='识别模型未配置或图片为空')
 
 	raw = (image or '').strip()
 	if raw.startswith('data:'):
@@ -75,20 +86,20 @@ async def solve_image(image: str) -> Optional[str]:
 	elif raw:
 		url = f'data:image/png;base64,{raw}'
 	else:
-		return None
+		return SolveResult(error='识别模型未配置或图片为空')
 
 	payload = {
 		'model': model,
-		'messages': [{
+		'input': [{
 			'role': 'user',
 			'content': [
-				{'type': 'text', 'text': PROMPT},
-				{'type': 'image_url', 'image_url': {'url': url}},
+				{'type': 'input_text', 'text': PROMPT},
+				{'type': 'input_image', 'image_url': url},
 			],
 		}],
-		# 够宽：网关的 auto 常路由到**推理模型**（deepseek-v4.1-flash 等），思考过程也计入
-		# completion_tokens。给窄了（如 200）它会先把预算烧在 reasoning 上，content 直接空。
-		'max_tokens': 1500,
+		'reasoning': {'effort': 'low'},
+		# 输出预算包含推理 token，保留足够空间让模型返回图片文字。
+		'max_output_tokens': 1500,
 	}
 	headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
 	# 走面板同一个出口代理，而不是直连：容器内 `<你的网关域名>` 解析到 127.0.0.1
@@ -98,16 +109,22 @@ async def solve_image(image: str) -> Optional[str]:
 	proxy = (os.getenv('CHECKIN_HTTP_PROXY') or os.getenv('CHECKIN_PROXY_URL') or '').strip() or None
 	try:
 		async with httpx.AsyncClient(timeout=VISION_TIMEOUT_S, proxy=proxy, trust_env=False) as client:
-			resp = await client.post(f'{base}/chat/completions', json=payload, headers=headers)
+			resp = await client.post(f'{base}/responses', json=payload, headers=headers)
+		if not resp.is_success:
+			return SolveResult(error=f'视觉服务 HTTP {resp.status_code}')
 		body = resp.json()
-		content = ((body.get('choices') or [{}])[0].get('message') or {}).get('content', '')
-		return _clean(content) or None
-	except Exception as exc:
-		# 识别失败不是致命错误：调用方会当作「这一轮没答对」继续重试/收尾。
-		# 但静默失败会让人分不清「模型没认出」和「压根没连上」，所以留一条可查的线。
-		if os.getenv('CHECKIN_DEBUG', '').strip() in ('1', 'true', 'yes'):
-			import traceback
-
-			print(f'[CAPTCHA] 识别失败: {type(exc).__name__}: {exc}')
-			traceback.print_exc()
-		return None
+		# Responses 的 output 可能先有 reasoning；只收集最终消息里的文字。
+		content = body.get('output_text') or ''.join(
+			part.get('text', '')
+			for item in body.get('output', []) if item.get('type') == 'message'
+			for part in item.get('content', []) if part.get('type') == 'output_text'
+		)
+		answer = _clean(content)
+		return SolveResult(answer=answer) if answer else SolveResult(error='视觉服务未返回可用内容')
+	except httpx.TimeoutException:
+		return SolveResult(error='视觉服务请求超时')
+	except httpx.RequestError:
+		return SolveResult(error='视觉服务连接失败')
+	except Exception:
+		# Never include provider responses, URLs, credentials or exception text.
+		return SolveResult(error='视觉服务响应无法解析或请求失败')

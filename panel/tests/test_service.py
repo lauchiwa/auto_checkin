@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from panel import newapi, scheduler
-from panel.service import CheckInService, window_start
+from panel.service import CheckInService, attempt_gate, window_start
 from panel.store import Account, AccountStore
 
 
@@ -471,6 +471,29 @@ async def test_the_visit_mechanism_needs_no_receipt(service, store, stub, monkey
 	assert visited == ['https://x.test']
 
 
+async def test_open_only_visit_opens_the_existing_profile_without_oauth_renewal(service, store, stub, monkeypatch):
+	monkeypatch.setenv('CHECKIN_OPEN_ONLY_HOSTS', 'relay16.example')
+	import panel.browser_login as browser_login
+
+	visits = []
+	async def visit(**kw):
+		visits.append(kw)
+		user = {'id': 23, 'quota': 87_500_000}
+		return browser_login.BrowserVisit(before=user, after=user, session='sess', checkin_at=time.time())
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	async def no_renewal(*_):
+		raise AssertionError('open-only mode must not renew through OAuth')
+	monkeypatch.setattr(service, '_renew_visit_session', no_renewal)
+	account = store.create(name='open_only', base_url='https://relay16.example', login_method='github', mechanism='visit', session='saved-session')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is True
+	assert visits and visits[0]['open_only'] is True
+	assert visits[0]['stored_session'] == 'saved-session'
+
+
 async def test_a_declared_visit_still_posts_a_route_the_probe_can_see(service, store, stub, monkeypatch):
 	"""`visit` declares what probing cannot see — so a route it *can* see outranks it.
 
@@ -541,7 +564,7 @@ async def test_a_visit_cannot_claim_today_is_done_when_the_bonus_beat_the_measur
 
 	monkeypatch.setattr(browser_login, 'browser_visit', visit)
 	account = store.create(
-		name='any-20220402125', base_url='https://relay8', username='u', password='p',
+		name='visit-account', base_url='https://relay8', username='u', password='p',
 		mechanism='visit', checkin_after='08:30',
 	)
 
@@ -743,17 +766,18 @@ def test_scheduler_due_needs_credentials_and_a_url():
 def test_scheduler_due_is_once_per_window_and_backs_off_on_failure():
 	yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
 	now = datetime.now(timezone.utc)
+
 	done = dict(session='s', last_success=True, last_run_at=now.isoformat())
 
 	assert scheduler.due(_account(**done)) is False, 'collected already: leave it alone'
-	assert scheduler.due(_account(**{**done, 'last_run_at': yesterday})) is True, 'a new window'
+	assert scheduler.due(_account(**{**done, 'last_run_at': yesterday})) is True, 'a new day'
 	assert scheduler.due(_account(session='s', last_success=True, last_run_at='not-a-date')) is True
 
-	# A failure is retried, but not on every tick: 30min, then 1h, 2h, 4h. The window has
-	# to be an old one for that to matter — a fresh window always gets its attempt — so
-	# pin it to a minute from now, which puts its opening a whole day back.
-	soon = (datetime.now().astimezone() + timedelta(minutes=1)).strftime('%H:%M')
-	failing = dict(session='s', last_success=False, checkin_after=soon)
+	# A failure is retried, but not on every tick: 30min, then 1h, 2h, 4h.
+	# 本机: 闸门用「今天 checkin_after 那个时刻」且不回滚，所以把 checkin_after 设成
+	# 一分钟前（已过闸门），退避才真正起作用。
+	past = (datetime.now().astimezone() - timedelta(minutes=1)).strftime('%H:%M')
+	failing = dict(session='s', last_success=False, checkin_after=past)
 
 	assert scheduler.due(_account(**failing, failures=1, last_run_at=now.isoformat())) is False
 	assert scheduler.due(
@@ -765,26 +789,48 @@ def test_scheduler_due_is_once_per_window_and_backs_off_on_failure():
 	assert scheduler.backoff_s(9) == scheduler.MAX_BACKOFF_S, 'and it stops widening at the cap'
 
 
-def test_a_site_whose_day_starts_at_0830_is_not_due_all_night():
-	"""relay8 opens its bonus at 08:30, so the day's boundary is 08:30 — a run that
-	succeeded at 09:00 is still the current window at 02:00, and the account must not
-	churn all night."""
+def test_a_site_whose_day_starts_at_0830_does_not_churn_all_night():
+	"""relay8 opens its bonus at 08:30 —— 这是「什么时候可以动手」，不是「哪一天」。
+
+	本机 语义（实测 relay18 后修正）：
+	  * 凌晨 02:00 不许动手（用户设的 08:30 必须挡住），但
+	  * 昨天 09:00 的成功记录仍算「昨天」，所以今天 09:00 前它是待签，不是「今天已签」。
+	上游把两者混成一个回滚窗口，结果面板每天凌晨抢跑、抢完又判「今天没记录」整天报失败。
+	"""
 	noon = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 	late = _account(session='s', checkin_after='08:30')
-	early = _account(session='s', checkin_after='08:30')
 
+	# 窗口语义本身保留给兼容：08:30 之前算「昨天的窗口」。
 	assert window_start(late, noon) == noon.replace(hour=8, minute=30).timestamp()
 	assert window_start(late, noon.replace(hour=2)) == (
 		noon.replace(hour=8, minute=30) - timedelta(days=1)
-	).timestamp(), 'before it opens, the current window is yesterday morning'
+	).timestamp(), 'before it opens, the upstream window is yesterday morning'
 	assert window_start(_account(session='s'), noon) == noon.replace(hour=0).timestamp(), 'default is midnight'
 	assert window_start(_account(session='s', checkin_after='nonsense'), noon) == noon.replace(hour=0).timestamp()
 
-	opened = window_start(late)
-	inside = datetime.fromtimestamp(opened + 60).astimezone().isoformat()
-	before = datetime.fromtimestamp(opened - 60).astimezone().isoformat()
-	assert scheduler.due(_account(session='s', checkin_after='08:30', last_success=True, last_run_at=inside)) is False
-	assert scheduler.due(_account(session='s', checkin_after='08:30', last_success=True, last_run_at=before)) is True
+	# 闸门：今天 08:30 之前一律不动手（这就是用户设置生效的地方）。
+	assert attempt_gate(late, noon) == noon.replace(hour=8, minute=30).timestamp()
+	assert attempt_gate(_account(session='s'), noon) == noon.replace(hour=0).timestamp()
+
+	two_am = noon.replace(hour=2, minute=0)
+	yesterday_ok = (noon - timedelta(days=1)).replace(hour=9, minute=0).isoformat()
+	assert scheduler.due(
+		_account(session='s', checkin_after='08:30', last_success=True, last_run_at=yesterday_ok),
+		two_am,
+	) is False, '凌晨还没到启动时刻，不许抢跑'
+
+	# 昨天成功过、今天过了闸门：待签。
+	assert scheduler.due(
+		_account(session='s', checkin_after='08:30', last_success=True, last_run_at=yesterday_ok),
+		noon,
+	) is True
+
+	# 今天 0 点后成功过：收工。
+	today_ok = noon.replace(hour=9, minute=0).isoformat()
+	assert scheduler.due(
+		_account(session='s', checkin_after='08:30', last_success=True, last_run_at=today_ok),
+		noon,
+	) is False
 
 
 @pytest.fixture
@@ -996,6 +1042,126 @@ async def test_a_stale_pasted_token_does_not_block_its_own_browser_fallback(
 	assert calls[0].access_token == 'sk-expired', 'the paste is what gets tried first'
 	assert calls[1].access_token is None, 'the dead token must not ride along with the fresh session'
 	assert calls[1].session == 'oauth-session'
+
+
+@pytest.mark.parametrize('hour, expected', [(1, True), (-1, False)])
+async def test_browser_ledger_uses_calendar_day_not_attempt_gate(service, store, monkeypatch, hour, expected):
+	import panel.browser_login as browser_login
+	import panel.service as service_module
+
+	midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+	monkeypatch.setattr(service_module.time, 'time', lambda: midnight + 12 * 3600)
+	monkeypatch.setattr(service_module, '_today_start', lambda: midnight)
+	async def visit(**_):
+		user = {'id': 7, 'quota': 1_000_000}
+		return browser_login.BrowserVisit(before=user, after=user, session='live', checkin_at=midnight + hour * 3600)
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(name='calendar', base_url='https://x.test', mechanism='login_bonus', checkin_after='09:10')
+	outcome = await service._browser_visit(account, newapi.SiteInfo(base_url=account.base_url))
+	assert outcome.success is expected
+	assert outcome.checked_in is False
+
+
+async def test_browser_fallback_preserves_new_body_token_and_persists_it(service, store, stub, browser, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+
+	calls, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', checkin_path='/api/user/checkin')
+	async def login(**_):
+		return SimpleNamespace(credential='', user={'id': 4242}, access_token='Bearer new-body-token')
+	async def check_in(login, site=None):
+		calls.append(login)
+		if len(calls) == 1:
+			return newapi.Outcome(False, error='凭据无效')
+		return newapi.Outcome(bool(login.access_token), access_token=login.access_token)
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	monkeypatch.setattr(newapi, 'check_in', check_in)
+	account = store.create(name='body-only', base_url='https://x.test', login_method='github', access_token='expired')
+	outcome = await service.check_in(account.id)
+	assert calls[1].access_token == 'Bearer new-body-token'
+	assert outcome.success
+	assert store.get(account.id).access_token == 'Bearer new-body-token'
+
+
+async def test_successful_http_token_rotation_is_persisted(service, store, stub):
+	_, box = stub
+	box['outcome'] = newapi.Outcome(True, access_token='Bearer rotated-body-token')
+	account = store.create(name='persist', base_url='https://x.test', access_token='old')
+	await service.check_in(account.id)
+	assert store.get(account.id).access_token == 'Bearer rotated-body-token'
+
+
+@pytest.mark.parametrize('paste', [None, 'bare-refresh-value'])
+async def test_refresh_fork_verifies_unlabelled_cookie_as_refresh(service, store, stub, auth, paste):
+	_, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', refresh_path=newapi.REFRESH_PATH)
+	_, seen = auth
+	account = store.create(name='bare', base_url='https://x.test', login_method='session', session='bare-refresh-value')
+	candidates = newapi.credentials_from_paste(paste) if paste else None
+	check = await service.verify_credential(account.id, candidates)
+	assert check.ok and check.kind == newapi.REFRESH_COOKIE
+	assert seen['spent'] == 'bare-refresh-value'
+	assert seen['access_token'] == 'Bearer token-1'
+	assert store.get(account.id).session == 'rotated-cookie'
+
+
+@pytest.mark.parametrize('backend,path', [('vyce', '/user/daily-reward'), ('sub2api', '/api/v1/check-in/status')])
+async def test_native_adapters_never_use_newapi_reconciliation(service, store, monkeypatch, backend, path):
+	from types import SimpleNamespace
+	account = store.create(name=backend, base_url='https://x.test', session='native-session')
+	async def forbidden(*args, **kwargs):
+		raise AssertionError('New API status and quota log cannot interpret native adapter receipts')
+	monkeypatch.setattr(newapi, 'checkin_status', forbidden)
+	monkeypatch.setattr(newapi, 'last_checkin_at', forbidden)
+	outcome = newapi.Outcome(True, checked_in=False)
+	await service._reconcile(account, outcome, time.time(), newapi.SiteInfo(base_url=account.base_url, backend=backend, status_path=path))
+	assert outcome.success and outcome.checked_in is False
+
+
+async def test_body_token_login_bonus_reads_balance_without_second_refresh(service, store, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+	async def login(**_):
+		return SimpleNamespace(credential='new-refresh', user={'id': 42}, access_token='Bearer current')
+	seen = []
+	async def balance(*_, **kwargs):
+		seen.append(kwargs)
+		return 3.0 if kwargs.get('access_token') == 'Bearer current' else 1.0
+	async def no_refresh(*_):
+		raise AssertionError('already have the token won by this browser hop')
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	monkeypatch.setattr(newapi, 'balance', balance)
+	monkeypatch.setattr(newapi, 'refresh_access', no_refresh)
+	account = store.create(name='bonus', base_url='https://x.test', login_method='github')
+	outcome = await service._browser_check_in(account, newapi.SiteInfo(base_url=account.base_url, refresh_path=newapi.REFRESH_PATH))
+	assert outcome.success and outcome.after_quota == 3.0
+	assert outcome.access_token == 'Bearer current'
+	assert seen[-1]['access_token'] == 'Bearer current'
+
+
+async def test_visit_renewal_accepts_body_only_token(service, store, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+	async def login(**_):
+		return SimpleNamespace(credential='', user={'id': 42}, access_token='Bearer current')
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	account = store.create(name='renew', base_url='https://x.test', login_method='github', session='old')
+	assert await service._renew_visit_session(account)
+	assert store.get(account.id).access_token == 'Bearer current'
+	assert not store.get(account.id).session
+
+
+async def test_manual_idp_verification_saves_body_token(service, store, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+	async def inject(*args, **kwargs):
+		return SimpleNamespace(credential='', api_user=42, access_token='Bearer current')
+	monkeypatch.setattr(browser_login, 'inject_idp_cookies', inject)
+	account = store.create(name='manual', base_url='https://x.test', login_method='github', session='old')
+	await service.inject_idp_cookies(account.id, '[]')
+	assert store.get(account.id).access_token == 'Bearer current'
+	assert not store.get(account.id).session
 
 
 # --- deleting an account, and the profile that outlived it ----------------------------------
@@ -1255,3 +1421,61 @@ async def test_a_renewal_is_only_attempted_when_the_card_is_actually_gone(servic
 
 	assert (outcome.success, outcome.checked_in) == (True, True), 'the balance moved: the bonus landed'
 	assert logins == [], 'no OAuth round trip on a day the card still works'
+
+
+@pytest.mark.parametrize('receipt,success,checked', [
+	('earlier_today', True, False),
+	('during_run', True, True),
+	('yesterday', False, False),
+	('unconfirmed', False, None),
+])
+async def test_open_only_completion_requires_today_allowance_receipt(service, store, monkeypatch, receipt, success, checked):
+	monkeypatch.setenv('CHECKIN_OPEN_ONLY_HOSTS', 'relay16.example')
+	from panel import browser_login
+	from panel import service as service_module
+	now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+	monkeypatch.setattr(service_module.time, 'time', lambda: now)
+	stamp = {'earlier_today': now - 3600, 'during_run': now, 'yesterday': now - 86400, 'unconfirmed': None}[receipt]
+	user = {'id': 23, 'username': 'alice', 'quota': 52_500_000}
+	async def visit(**kw):
+		assert kw['open_only'] is True
+		return browser_login.BrowserVisit(before=user, after=user, session='rotated-refresh', checkin_at=stamp)
+	async def forbidden(*_, **__):
+		raise AssertionError('open_only type-1 allowance must not use OAuth or generic type-4/status reconciliation')
+	site = newapi.SiteInfo(base_url='https://relay16.example', status_path='/api/user/checkin')
+	async def attempt(account):
+		return await service._browser_visit(account, site, open_only=True), site
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	monkeypatch.setattr(service, '_attempt', attempt)
+	monkeypatch.setattr(service, '_renew_visit_session', forbidden)
+	monkeypatch.setattr(newapi, 'last_checkin_at', forbidden)
+	monkeypatch.setattr(newapi, 'checkin_status', forbidden)
+	account = store.create(name='open_only-proof', base_url='https://relay16.example', login_method='github', mechanism='visit')
+	outcome = await service.check_in(account.id)
+	assert (outcome.success, outcome.checked_in) == (success, checked)
+	assert outcome.awarded is None, 'an existing daily receipt is not money won by this run'
+	assert bool(outcome.error) is not success
+	saved = store.get(account.id)
+	assert saved.session == 'rotated-refresh', 'save the rotated credential even when the allowance is unconfirmed'
+	assert saved.last_success == success and saved.last_checked_in == checked
+	assert saved.last_quota == pytest.approx(105.0)
+
+
+@pytest.mark.parametrize('configured,base_url,expected', [
+	(None, 'https://relay16.example', False),
+	('', 'https://relay16.example', False),
+	(' , , ', 'https://relay16.example', False),
+	('relay16.example', 'https://relay16.example/console', True),
+	(' relay17.example, RELAY16.EXAMPLE. , ', 'https://ReLaY16.Example.:443', True),
+	('relay16.example', 'https://sub.relay16.example', False),
+	('relay16.example', 'https://relay16.example.attacker.test', False),
+	('relay16.example', 'https://relay16.example@attacker.test', False),
+	('https://relay16.example', 'https://relay16.example', False),
+])
+def test_open_only_hosts_require_explicit_exact_hostname(monkeypatch, configured, base_url, expected):
+	from panel.service import _open_only_visit
+	if configured is None:
+		monkeypatch.delenv('CHECKIN_OPEN_ONLY_HOSTS', raising=False)
+	else:
+		monkeypatch.setenv('CHECKIN_OPEN_ONLY_HOSTS', configured)
+	assert _open_only_visit(Account(id=1, name='A', base_url=base_url)) is expected

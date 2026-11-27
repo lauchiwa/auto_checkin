@@ -44,7 +44,7 @@ def service(store):
 
 @pytest.fixture
 def client(store, service):
-	return TestClient(create_app(store=store, service=service))
+	return TestClient(create_app(store=store, service=service), base_url='http://127.0.0.1')
 
 
 def test_crud_round_trip(client, store, service):
@@ -375,7 +375,7 @@ def test_the_health_route_never_touches_an_account(client, store):
 
 
 def test_without_a_build_there_is_no_spa_but_the_api_still_answers(store, service):
-	client = TestClient(create_app(store=store, service=service, dist_dir=None))
+	client = TestClient(create_app(store=store, service=service, dist_dir=None), base_url='http://127.0.0.1')
 
 	assert client.get('/api/accounts').status_code == 200
 	assert client.get('/').status_code == 404
@@ -387,7 +387,7 @@ def test_a_built_frontend_is_served_and_unknown_account_paths_fall_back_to_it(tm
 	(dist / 'index.html').write_text('<div id=root></div>', encoding='utf-8')
 	(dist / 'assets' / 'app.js').write_text('console.log(1)', encoding='utf-8')
 
-	client = TestClient(create_app(store=store, service=service, dist_dir=dist))
+	client = TestClient(create_app(store=store, service=service, dist_dir=dist), base_url='http://127.0.0.1')
 
 	assert client.get('/').text == '<div id=root></div>'
 	assert client.get('/assets/app.js').status_code == 200
@@ -526,6 +526,35 @@ def test_a_paste_that_is_not_a_cookie_jar_is_422_and_touches_no_profile(client, 
 	assert response.status_code == 422 and 'JSON' in response.json()['detail']
 
 
+@pytest.mark.parametrize('route', ['browser-login', 'idp-cookies'])
+def test_profile_busy_returns_conflict(client, store, service, monkeypatch, route):
+	import json
+	import panel.browser_login as module
+	from panel.vendor.utils.browser import ProfileBusyError
+	account = store.create(name='A', base_url='https://x.test', login_method='github')
+	raise_busy = AsyncMock(side_effect=ProfileBusyError('浏览器配置正在使用，请稍后重试'))
+	monkeypatch.setattr(module, 'browser_login', raise_busy)
+	service.inject_idp_cookies = raise_busy
+	payload = {'cookies': json.dumps([{'name': 'user_session', 'value': 'test', 'domain': '.github.com'}])}
+	if route == 'browser-login':
+		payload = {}
+	response = client.post(f'/api/accounts/{account.id}/{route}', json=payload)
+	assert response.status_code == 409
+	assert '正在使用' in response.json()['detail']
+
+
+@pytest.mark.parametrize('method,path', [
+	('post', '/idp-transfer'),
+	('post', '/idp-transfer/complete'),
+	('get', '/idp-transfer/jobs/removed-ticket'),
+])
+def test_extension_transfer_endpoints_are_removed(client, store, service, method, path):
+	account = store.create(name='GitHub', base_url='https://x.test', login_method='github')
+	response = getattr(client, method)(f'/api/accounts/{account.id}{path}')
+	assert response.status_code == 404
+	service.inject_idp_cookies.assert_not_called()
+
+
 def test_injecting_into_a_password_account_is_refused_with_the_reason(client, store, service):
 	"""A password or session account has no IdP profile to feed — pasting the site's own
 	cookie is the whole job there, and saying so beats a generic failure."""
@@ -547,7 +576,7 @@ def test_injecting_with_no_browser_installed_is_a_reason_not_a_crash(store, monk
 	from panel.service import CheckInService
 
 	monkeypatch.setitem(sys.modules, 'panel.browser_login', None)
-	real = TestClient(create_app(store=store, service=CheckInService(store)))
+	real = TestClient(create_app(store=store, service=CheckInService(store)), base_url='http://127.0.0.1')
 	account = store.create(name='A', base_url='https://x.test', login_method='github')
 
 	response = real.post(f'/api/accounts/{account.id}/idp-cookies', json={'cookies': IDP_JAR})
@@ -560,7 +589,7 @@ def test_injecting_into_a_password_account_never_reaches_the_browser(store):
 	before any import or launch is attempted."""
 	from panel.service import CheckInService
 
-	real = TestClient(create_app(store=store, service=CheckInService(store)))
+	real = TestClient(create_app(store=store, service=CheckInService(store)), base_url='http://127.0.0.1')
 	account = store.create(name='A', base_url='https://x.test', login_method='password')
 
 	response = real.post(f'/api/accounts/{account.id}/idp-cookies', json={'cookies': IDP_JAR})

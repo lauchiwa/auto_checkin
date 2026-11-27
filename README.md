@@ -128,7 +128,8 @@ CI 在境外，构建时用 `NPM_REGISTRY` / `DEBIAN_MIRROR` / `PIP_INDEX` 三�
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `PANEL_ALLOWED_HOSTS` | 空 | 面板接受的访问地址，逗号分隔，`*.example.com` 匹配子域名。回环地址始终允许；用局域网 IP、Tailscale 名或反代域名访问时必须写进来，否则返回 400 |
+| `PANEL_ALLOWED_ORIGINS` | 空 | 远程浏览器访问的精确来源（协议、主机名及可选端口），逗号分隔，不带路径；同时允许对应的 Host |
+| `PANEL_ALLOWED_HOSTS` | 空 | 额外允许的主机名，逗号分隔，支持 `*.example.com`。回环地址始终允许；未设置 `PANEL_ALLOWED_ORIGINS` 时兼容旧版按主机名校验来源 |
 | `PANEL_SCHEDULER` | `1` | 每日自动签到；`0` 只保留手动触发 |
 | `CHECKIN_HTTP_PROXY` / `CHECKIN_PROXY_URL` | 空 | HTTP / 浏览器请求的出口代理，直连得通就不用设 |
 | `CHECKIN_BROWSER_PROXY` | 空 | `1` 时浏览器上下文整体走代理 |
@@ -147,7 +148,8 @@ CI 在境外，构建时用 `NPM_REGISTRY` / `DEBIAN_MIRROR` / `PIP_INDEX` 三�
 4. `panel/newapi.py` —— 图形验证码重试接线（`_fetch_captcha` / `_retry_with_captcha`）
 5. `panel/service.py` / `panel/newapi.py` —— 两类新后端的**廉价分流探测**
    （`/user/daily-reward` 与 `/api/v1/check-in/status` 未登录回 401 JSON），
-   命中才整条走对应模块，对 New API 系零副作用
+   命中才整条走对应模块。vyce / Sub2API 使用各自的状态与领取协议，明确跳过 New API 的
+   status/额度日志二次核对；不会把它们的凭据发送给不兼容的 New API 路径。
 
 ### 工程加固（都实测踩过）
 6. **子路径部署** —— `frontend/vite.config.ts` 的 `base` 由 `CHECKIN_BASE` 注入
@@ -173,7 +175,11 @@ CI 在境外，构建时用 `NPM_REGISTRY` / `DEBIAN_MIRROR` / `PIP_INDEX` 三�
 ## 安全
 
 - 面板**没有登录功能**，账号凭据明文存储（上游 ADR-0003 的设计取舍：单用户、跑自己机器上）。
-  默认配置只监听 `127.0.0.1`，所以本机用没问题。
+  默认绑定 `127.0.0.1`；账号 API 不返回密码、session、access token，只返回是否已设置。
+  修改账号时凭据留空保留旧值；API 显式传 `null` 或空字符串可清除。
+  POSIX 数据库及备份权限为 `0600`，新建数据目录为 `0700`，Windows 仍需配置操作系统 ACL。
+- 远程浏览器访问须设置 `PANEL_ALLOWED_ORIGINS`，如 `https://panel.example.com`（不带路径）。
+  Host 与写请求来源校验不替代登录鉴权；详见 [部署说明](docs/deploying.md)。
 - 想从手机 / 别的设备访问 → 用 Tailscale、WireGuard 之类的**私有网络**，别把端口公开。
 - 必须放公网 → **认证 + TLS + 面板端口不对外，三者缺一不可**。做法见 `docs/deploying.md`。
 - `.env` 已 gitignore。别把网关 key / 账号密码提交进仓库。
