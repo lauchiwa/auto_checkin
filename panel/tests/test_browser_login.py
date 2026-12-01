@@ -376,8 +376,69 @@ async def test_a_stale_spa_login_is_cleared_before_looking_for_the_button(browse
 
 	assert clicks[0]['storage'] == {}, 'the stale SPA login must be gone before we look for the button'
 	routes = [SITE + '/login'] + ([SITE + '/sign-in'] if login_path == '/sign-in' else [])
-	assert context.pages[0].gotos == routes * 2, 'both route discovery and post-logout discovery remain functional'
+	assert context.pages[0].gotos == routes + [SITE + login_path], 'after the logout, go straight back to the route that drew the button'
 	assert clicks[0]['url'] == SITE + login_path
+
+
+async def test_the_route_a_spa_redirected_to_is_the_one_revisited(browser, monkeypatch):
+	"""anyrouter's SPA turns `/login` into `/sign-in` on its own. Coming back after the logout
+	should land on `/sign-in` directly instead of repeating that hop on a slow host."""
+	_show_login_button_on(monkeypatch, '/sign-in')
+	context, grants, clicks = browser
+	grants.append({'name': 'session', 'value': LIVE, 'domain': 'site.test'})
+	original_goto = FakePage.goto
+
+	async def spa_redirect(self, url, **kw):
+		await original_goto(self, url, **kw)
+		if url == SITE + '/login':
+			self.url = SITE + '/sign-in'
+
+	monkeypatch.setattr(FakePage, 'goto', spa_redirect)
+
+	await _login()
+
+	assert context.pages[0].gotos == [SITE + '/login', SITE + '/sign-in']
+	assert clicks[0]['url'] == SITE + '/sign-in'
+
+
+async def test_the_tab_the_context_opens_with_is_reused(browser):
+	"""A persistent context starts with one blank tab. Opening a second one costs a renderer that a
+	small host pays for in swap, and the blank one sat there for the whole run."""
+	context, grants, _ = browser
+	blank = FakePage('about:blank', storage=dict(STALE))
+	context.pages.append(blank)
+	grants.append({'name': 'session', 'value': LIVE, 'domain': 'site.test'})
+
+	await _login()
+
+	assert context.pages == [blank], 'no extra tab was opened'
+	assert blank.gotos, 'the login ran in the reused tab'
+
+
+CHALLENGED = 'https://connect.linux.do/oauth2/authorize?client_id=x&state=y'
+
+
+@pytest.mark.parametrize('headless', [True, False])
+async def test_only_an_unattended_run_reloads_a_challenged_idp_page(browser, monkeypatch, headless):
+	"""Re-navigating a held challenge improves the odds when nobody is watching. With a person at
+	the window it throws away a challenge they may be solving, or one about to clear — measured
+	2026-12-01 on a 1/8-OCPU host, one connect.linux.do challenge took 114s against a 120s cadence."""
+	context, _, _ = browser
+	page = FakePage(CHALLENGED)
+	context.pages.append(page)
+
+	async def challenged(target):
+		return 'connect.linux.do' in target.url
+
+	monkeypatch.setattr(bl, '_challenge_present', challenged)
+
+	with pytest.raises(TimeoutError):
+		await _login(headless=headless)
+
+	if headless:
+		assert page.gotos and set(page.gotos) == {CHALLENGED}, 'the bounded retry re-opens the same page'
+	else:
+		assert page.gotos == [], 'a visible window is left to the person driving it'
 
 
 async def test_the_wait_is_bounded_by_the_clock_not_the_tick_count(browser, monkeypatch):
@@ -1005,7 +1066,7 @@ async def test_a_login_card_that_paints_before_its_status_arrives_gets_a_second_
 	assert credential == LIVE, 'the second look has to actually complete the login'
 	assert len(looks) == 2, 'looked again rather than giving up on the first miss'
 	routes = [SITE + '/login'] + ([SITE + '/sign-in'] if login_path == '/sign-in' else [])
-	assert context.pages[0].gotos == routes * 3, 'the extra look followed another complete route discovery'
+	assert context.pages[0].gotos == routes + [SITE + login_path] + routes, 'the extra look followed another complete route discovery'
 	assert looks == [SITE + login_path] * 2
 
 

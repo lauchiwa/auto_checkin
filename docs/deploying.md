@@ -94,8 +94,9 @@ its noVNC viewer with the dedicated override:
 docker compose -f docker-compose.yml -f deploy/docker-compose.vnc.yml up -d
 ```
 
-Keep any existing override files in that command. Open <http://127.0.0.1:6080/vnc.html>,
+Keep any existing override files in that command. Open <http://127.0.0.1:6080/vnc.html?resize=scale>,
 connect, then click the panel's browser-login action and finish authorization in noVNC.
+The visible login has a 10-minute budget, including browser launch and any Cloudflare check.
 For a remote host, forward the viewer with `ssh -N -L 6080:127.0.0.1:6080 user@server`.
 The port binds to loopback because the viewer controls the logged-in browser.
 

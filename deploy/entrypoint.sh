@@ -36,7 +36,9 @@ if [ "${CHECKIN_VNC:-0}" = "1" ]; then
 	rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
 
 	echo '[VNC] 启动虚拟显示器 :99 ...'
-	Xvfb :99 -screen 0 1440x900x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+	# 浏览器视口固定 1920x1080（browser.py），有头窗口实测 1928x1211+10+10。屏幕小于
+	# 窗口时右侧和底部在 noVNC 里看不到（2026-12-01 在 1440x900 上实测），授权按钮可能落在外面。
+	Xvfb :99 -screen 0 1952x1232x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 	xvfb_pid=$!
 	display_ready=0
 	attempt=0

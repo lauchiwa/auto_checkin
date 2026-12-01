@@ -213,7 +213,7 @@ export default function App() {
   }
 
   const browserLogin = (acc: Account) => {
-    toast(`${acc.name}: 正在打开浏览器窗口，请在窗口里登录并授权（最多等 5 分钟）`, true)
+    toast(`${acc.name}: 正在打开浏览器窗口，请在窗口里登录并授权（最多等 10 分钟）`, true)
     return run(acc.id, () => api.browserLogin(acc.id), (result) =>
       toast(
         result.warning

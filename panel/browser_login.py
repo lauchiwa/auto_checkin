@@ -102,7 +102,11 @@ IDP_CHALLENGE_MAX_ATTEMPTS = 3  # per challenged page, not per run — the hop i
 # plus navigation and consent. A single-page budget is what starved the second challenge live.
 # Still a hard deadline: a chain that survives it fails honestly rather than hanging.
 SESSION_TIMEOUT_S = 600
-HUMAN_TIMEOUT_S = 300  # visible window: someone is typing a password and a 2FA code
+# Visible window: someone is typing a password and a 2FA code, and the budget also covers launch
+# and the challenged hop before the login form appears. Measured 2026-12-01 on a 1/8-OCPU host:
+# launch 47s, site route discovery 73s, connect.linux.do challenge 114s — 255s before linux.do/login
+# rendered, which left a 300s budget 45s for the human.
+HUMAN_TIMEOUT_S = 600
 INJECTION_VERIFY_TIMEOUT_S = 180  # imported cookies are retained even if this shorter proof times out
 INJECTION_TIMEOUT_S = 240  # launch + cookie write + verification; safe close may take longer
 POLL_S = 2
@@ -652,7 +656,7 @@ async def _clear_cloudflare_state(context, hosts: tuple[str, ...]) -> int:
 	return len(stale)
 
 
-async def _forget_spa_login(page, base_url: str, texts=None) -> None:
+async def _forget_spa_login(page, base_url: str, texts=None, prefer: Optional[str] = None) -> None:
 	"""Cookies are only half of the logout: the SPA keeps the user in localStorage
 	and its router sends /login straight to /console while that is there, so the
 	OAuth button we came for would not exist. Clear it and come back.
@@ -662,6 +666,9 @@ async def _forget_spa_login(page, base_url: str, texts=None) -> None:
 	the failure this function exists to prevent. The cost is that the site's cached status
 	goes too, which can cost the login card its provider chooser on the next paint; the
 	caller reloads once when the button is missing rather than narrowing the clear here.
+
+	`prefer` is the route that already drew the button before the clear. Coming back to it
+	first skips a full re-discovery, which cost ~30s of extra navigations on a slow host.
 	"""
 	try:
 		await page.evaluate('() => { localStorage.clear(); sessionStorage.clear(); }')
@@ -670,12 +677,14 @@ async def _forget_spa_login(page, base_url: str, texts=None) -> None:
 	# `texts` is only absent for a caller that is not looking for a login entry point; fall back
 	# to the plain first route there rather than probing for something it does not want.
 	if texts:
-		await _goto_login(page, base_url, texts)
+		await _goto_login(page, base_url, texts, prefer=prefer)
 	else:
 		await page.goto(f'{base_url}{LOGIN_PATHS[0]}', wait_until='domcontentloaded')
 
 
-async def _goto_login(page, base_url: str, texts, timeout_ms: int = LOGIN_PROBE_MS) -> None:
+async def _goto_login(
+	page, base_url: str, texts, timeout_ms: int = LOGIN_PROBE_MS, prefer: Optional[str] = None
+) -> Optional[str]:
 	"""Land on the site's own login page, trying each route in `LOGIN_PATHS` until one draws `texts`.
 
 	Not every fork redirects `/login` to its real login route. Measured 2026-09-14 across every
@@ -692,15 +701,22 @@ async def _goto_login(page, base_url: str, texts, timeout_ms: int = LOGIN_PROBE_
 	On a site that redirects, the first route is already the second page, so the button shows up
 	immediately and no extra navigation happens. When no route draws it the last one is left in
 	place, so the caller's failure names a page the owner could actually open.
+
+	Returns the route the button was found on, or None. A known-good `prefer` is tried first.
+	The route is read from where the page *landed*: anyrouter's SPA turns `/login` into
+	`/sign-in` itself, so returning the path that was asked for would repeat that hop.
 	"""
-	for path in LOGIN_PATHS:
+	paths = (prefer, *(p for p in LOGIN_PATHS if p != prefer)) if prefer in LOGIN_PATHS else LOGIN_PATHS
+	for path in paths:
 		await page.goto(f'{base_url}{path}', wait_until='domcontentloaded')
 		await _wait_for_rendered(page, texts, timeout_ms)
 		try:
 			if await page.locator(', '.join(_selectors(texts))).first.is_visible():
-				return
+				landed = urlsplit(page.url).path
+				return next((p for p in LOGIN_PATHS if landed.endswith(p)), path)
 		except Exception:  # an unhydrated page has no such locator yet
 			continue
+	return None
 
 
 # Cloudflare's own widget script — what a fork loads when it wants a token. Loaded explicitly
@@ -1174,13 +1190,15 @@ async def _browser_login(
 		progress['phase'] = '准备站点会话'
 		await _clear_cloudflare_state(context, IDP_HOSTS.get(provider, ()))
 		dropped = await _forget_site(context, root)
-		page = await context.new_page()
+		# Reuse the tab a persistent context opens with: a second renderer is memory a small host
+		# swaps for, and the blank tab otherwise sits there for the whole run.
+		page = next((p for p in context.pages if p.url in ('', 'about:blank')), None) or await context.new_page()
 		await prepare_browser_page(page)
 		progress['phase'] = '打开站点登录页'
-		await _goto_login(page, base_url, buttons)
+		login_path = await _goto_login(page, base_url, buttons)
 		progress['phase'] = '等待站点页面就绪'
 		await wait_for_waf_ready(page)
-		await _forget_spa_login(page, base_url, buttons)
+		await _forget_spa_login(page, base_url, buttons, prefer=login_path)
 
 		# Twice, because the logout above can cost the OAuth button its own render. These SPAs
 		# decide on the *first* paint whether the card shows the provider chooser or the
@@ -1305,8 +1323,12 @@ async def _browser_login(
 			# that same tab after one bounded attempt so its existing session gets a fresh draw.
 			# This improves the odds only; Cloudflare can still hold every attempt. `_logged_in`
 			# ran first this tick, so a proven login can never be disturbed by this branch.
+			#
+			# Headless only. With a person at the window, a reload throws away a challenge they may
+			# be solving or one that is about to clear: measured 2026-12-01 on a 1/8-OCPU host, one
+			# connect.linux.do challenge took 114s to clear, just inside this 120s cadence.
 			now = time.monotonic()
-			for open_page in challenged_pages:
+			for open_page in (challenged_pages if headless else ()):
 				state = challenge_started.get(id(open_page))
 				if not state or state[2] >= IDP_CHALLENGE_MAX_ATTEMPTS:
 					continue

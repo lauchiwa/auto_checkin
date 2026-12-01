@@ -109,8 +109,10 @@ LinuxDO / GitHub 的「浏览器登录」需要可见浏览器。默认关闭虚
 docker compose -f docker-compose.yml -f deploy/docker-compose.vnc.yml up -d
 ```
 
-打开 <http://127.0.0.1:6080/vnc.html> 并连接，再在面板点击「浏览器登录」，
-到 noVNC 画面里完成登录和授权。远程服务器通过 SSH 转发访问：
+打开 <http://127.0.0.1:6080/vnc.html?resize=scale> 并连接，再在面板点击「浏览器登录」，
+到 noVNC 画面里完成登录和授权（`resize=scale` 把整块虚拟屏幕缩放进窗口）。
+整个过程最多等 10 分钟；小内存主机上启动浏览器和 LinuxDO 的人机验证可能各要 1~2 分钟，
+人机验证期间页面会自己刷新几次，等它停下再操作。远程服务器通过 SSH 转发访问：
 `ssh -N -L 6080:127.0.0.1:6080 user@server`，然后打开同一地址。
 已有 Compose 覆盖文件时，把 VNC 文件追加到原命令中，保留原来的镜像和挂载配置。
 
