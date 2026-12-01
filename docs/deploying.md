@@ -85,6 +85,26 @@ If your proxy runs on the host, it is not `127.0.0.1` from inside a container:
   CHECKIN_PROXY_URL: http://host.docker.internal:7897
 ```
 
+### Browser login in Docker
+
+The manual LinuxDO/GitHub login opens a headed browser. Enable the virtual display and
+its noVNC viewer with the dedicated override:
+
+```bash
+docker compose -f docker-compose.yml -f deploy/docker-compose.vnc.yml up -d
+```
+
+Keep any existing override files in that command. Open <http://127.0.0.1:6080/vnc.html>,
+connect, then click the panel's browser-login action and finish authorization in noVNC.
+For a remote host, forward the viewer with `ssh -N -L 6080:127.0.0.1:6080 user@server`.
+The port binds to loopback because the viewer controls the logged-in browser.
+
+For an existing image deployment, add `CHECKIN_VNC: "1"` to the service environment and
+`127.0.0.1:6080:6080` to its ports, preserving the image and data mounts. Run
+`docker compose up -d` to recreate the container; `restart` does not apply those changes.
+Setting `DISPLAY=:99` alone does not start Xvfb. If the display still fails, check the
+container logs and `/tmp/xvfb.log`. Sub2API's browser login also requires this display.
+
 ### The one line that matters
 
 ```yaml

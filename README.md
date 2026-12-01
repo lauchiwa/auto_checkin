@@ -100,6 +100,26 @@ docker compose logs -f
 默认配置**不含任何环境特定内容**：没有代理、没有外部识别服务、只监听回环地址，
 克隆下来直接就能跑。
 
+### Docker 中使用「浏览器登录」
+
+LinuxDO / GitHub 的「浏览器登录」需要可见浏览器。默认关闭虚拟显示器，
+点击时会出现 `Missing X server or $DISPLAY`。使用专用覆盖文件开启：
+
+```bash
+docker compose -f docker-compose.yml -f deploy/docker-compose.vnc.yml up -d
+```
+
+打开 <http://127.0.0.1:6080/vnc.html> 并连接，再在面板点击「浏览器登录」，
+到 noVNC 画面里完成登录和授权。远程服务器通过 SSH 转发访问：
+`ssh -N -L 6080:127.0.0.1:6080 user@server`，然后打开同一地址。
+已有 Compose 覆盖文件时，把 VNC 文件追加到原命令中，保留原来的镜像和挂载配置。
+
+已有部署也可以直接给 `panel` 设置 `CHECKIN_VNC: "1"`，并添加端口
+`127.0.0.1:6080:6080`。修改后执行 `docker compose up -d` 重新创建容器；
+`docker compose restart` 不会应用环境变量或端口变更。仅设置 `DISPLAY=:99`
+不会启动显示服务。若已经启用仍报错，检查容器日志及 `/tmp/xvfb.log`。
+Sub2API 的浏览器自动登录同样需要虚拟显示器。
+
 ### 国内 / 被墙环境（可选覆盖层）
 
 被墙的中转站直连不通，需要出口代理。这类配置放在
@@ -167,7 +187,7 @@ CI 在境外，构建时用 `NPM_REGISTRY` / `DEBIAN_MIRROR` / `PIP_INDEX` 三�
     无外部服务、绑回环），本机特有的取舍挪到
     `deploy/docker-compose.override.example.yml`。这样别人克隆下来直接能跑，
     不会因为照抄一份写死了代理地址的配置而全部超时。
-13. **`CHECKIN_VNC` 改为默认关** —— 只有「浏览器登录」需要容器内虚拟显示器；
+13. **`CHECKIN_VNC` 改为默认关** —— 手动浏览器登录和 Sub2API 浏览器登录需要容器内虚拟显示器；
     不打开时面板照常工作，纯 HTTP 签到完全不受影响
 
 ---

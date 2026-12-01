@@ -37,20 +37,36 @@ if [ "${CHECKIN_VNC:-0}" = "1" ]; then
 
 	echo '[VNC] 启动虚拟显示器 :99 ...'
 	Xvfb :99 -screen 0 1440x900x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
-	sleep 2
+	xvfb_pid=$!
+	display_ready=0
+	attempt=0
+	while [ "$attempt" -lt 10 ]; do
+		if xdpyinfo -display :99 >/dev/null 2>&1; then
+			display_ready=1
+			break
+		fi
+		kill -0 "$xvfb_pid" 2>/dev/null || break
+		attempt=$((attempt + 1))
+		sleep 1
+	done
 
-	echo '[VNC] 启动 x11vnc（只绑 127.0.0.1）...'
-	x11vnc -display :99 -rfbport 5900 -localhost -nopw -forever -shared \
-		-o /tmp/x11vnc.log -bg >/dev/null 2>&1 || true
-	sleep 1
+	if [ "$display_ready" = 1 ]; then
+		# 只有确认 X server 可连接才向面板传递 DISPLAY。
+		export DISPLAY=:99
+		echo '[VNC] 启动 x11vnc（只绑 127.0.0.1）...'
+		x11vnc -display :99 -rfbport 5900 -localhost -nopw -forever -shared \
+			-o /tmp/x11vnc.log -bg >/dev/null 2>&1 || true
+		sleep 1
 
-	echo '[VNC] 启动 noVNC 网页桥（0.0.0.0:6080，外层代理要加鉴权）...'
-	websockify --web=/usr/share/novnc 0.0.0.0:6080 localhost:5900 \
-		>/tmp/websockify.log 2>&1 &
-	sleep 1
-
-	# 让面板的浏览器出现在这块虚拟屏幕上（有头模式需要 DISPLAY）。
-	export DISPLAY=:99
+		echo '[VNC] 启动 noVNC 网页桥（0.0.0.0:6080，外层代理要加鉴权）...'
+		websockify --web=/usr/share/novnc 0.0.0.0:6080 localhost:5900 \
+			>/tmp/websockify.log 2>&1 &
+		sleep 1
+	else
+		unset DISPLAY
+		echo '[VNC] 虚拟显示器启动失败，浏览器登录不可用；面板继续运行。请检查 /tmp/xvfb.log：' >&2
+		tail -n 20 /tmp/xvfb.log >&2 || true
+	fi
 fi
 
 # 交给上游原来的入口（run.py 会做 sandbox.prepare + uvicorn.run）。

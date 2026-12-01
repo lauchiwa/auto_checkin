@@ -76,9 +76,8 @@ services:
       # 设 "1" 后容器内起 Xvfb + x11vnc + noVNC：面板的「浏览器登录」会开一个**有界面**
       # 的浏览器（要人手动点 GitHub / LinuxDO 授权），没有虚拟显示器时它会崩
       # （TargetClosedError: Missing X server）。
-      # 注意：**只有「浏览器登录」需要它**；纯 HTTP 签到和 Sub2API 的自动登录都能
-      # 在无显示器下跑（后者用 headless=False 但依赖 Xvfb，见代码注释）。
-      # 用法见 deploy/entrypoint.sh。
+      # Sub2API 的浏览器自动登录也需要它；纯 HTTP 签到不受影响。
+      # 叠加 deploy/docker-compose.vnc.yml 可同时启用并发布回环 noVNC 端口。
       CHECKIN_VNC: ${CHECKIN_VNC:-0}
 
     volumes:

@@ -62,7 +62,7 @@ ARG DEBIAN_MIRROR=mirrors.tencent.com
 ARG PIP_INDEX=https://mirrors.tencent.com/pypi/simple
 RUN sed -i "s@deb.debian.org@${DEBIAN_MIRROR}@g" /etc/apt/sources.list.d/debian.sources \
 	&& apt-get update \
-	&& apt-get install -y --no-install-recommends tzdata xvfb x11vnc novnc websockify \
+	&& apt-get install -y --no-install-recommends tzdata xvfb x11-utils x11vnc novnc websockify \
 	&& pip install --no-cache-dir -i ${PIP_INDEX} playwright==1.62.0 \
 	&& playwright install-deps chromium \
 	&& pip uninstall -y -q playwright \

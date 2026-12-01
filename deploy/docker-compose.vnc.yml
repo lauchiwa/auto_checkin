@@ -1,0 +1,9 @@
+# 只启用容器内可见浏览器，不引入代理或子路径配置。
+# docker compose -f docker-compose.yml -f deploy/docker-compose.vnc.yml up -d
+services:
+  panel:
+    environment:
+      CHECKIN_VNC: "1"
+    ports:
+      # noVNC 可直接操作已登录的浏览器，只向宿主回环地址发布。
+      - "127.0.0.1:${CHECKIN_VNC_PORT:-6080}:6080"

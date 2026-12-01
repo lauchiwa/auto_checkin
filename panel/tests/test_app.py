@@ -220,6 +220,24 @@ def test_no_browser_installed_is_a_reason_not_a_crash(client, store, monkeypatch
 	assert response.json()['detail']
 
 
+def test_browser_login_without_display_preserves_credentials(client, store, service, monkeypatch):
+	from panel.vendor.utils import browser as br
+
+	monkeypatch.setattr(br.sys, 'platform', 'linux')
+	monkeypatch.delenv('DISPLAY', raising=False)
+	account = store.create(
+		name='A', base_url='https://x.test', login_method='linuxdo',
+		session='existing-session', access_token='existing-token',
+	)
+	response = client.post(f'/api/accounts/{account.id}/browser-login', json={})
+	assert response.status_code == 400
+	assert 'CHECKIN_VNC=1' in response.json()['detail']
+	assert 'TargetClosedError' not in response.json()['detail']
+	saved = store.get(account.id)
+	assert (saved.session, saved.access_token) == ('existing-session', 'existing-token')
+	service.bootstrap.assert_not_called()
+
+
 PASTED_JAR = """[
 	{"domain": ".x.test", "name": "session", "value": "abc123", "session": false, "hostOnly": false},
 	{"domain": ".x.test", "name": "_ga", "value": "GA1.1.9", "session": false, "storeId": null}

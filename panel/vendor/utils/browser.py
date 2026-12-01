@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -278,6 +279,17 @@ class ProfileBusyError(RuntimeError):
 	"""A profile is owned by another login, import, or check-in."""
 
 
+class BrowserDisplayError(RuntimeError):
+	"""A headed browser cannot connect to the server's graphical display."""
+
+
+_DISPLAY_UNAVAILABLE = (
+	'浏览器登录需要图形显示服务。Docker 部署请启用 CHECKIN_VNC=1 并重新创建容器，'
+	'再通过 noVNC 完成登录；已启用时请检查容器内 /tmp/xvfb.log 和 DISPLAY。'
+	'普通 Linux 环境请在桌面会话或 Xvfb 中运行。'
+)
+
+
 _PROFILE_BUSY = '该账号的浏览器配置正在被登录、导入或签到使用，请等待当前操作结束后重试（不会清除 GitHub 会话）'
 
 
@@ -357,6 +369,23 @@ class _EphemeralBrowserContext:
 
 
 async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: bool = False) -> BrowserContext:
+	# Fail before downloading Chromium or acquiring a profile when a container has no
+	# display. Keep headed mode: an OAuth login may need the owner's interaction.
+	if not settings.headless and sys.platform.startswith('linux') and not os.getenv('DISPLAY', '').strip():
+		raise BrowserDisplayError(_DISPLAY_UNAVAILABLE)
+	try:
+		return await _launch_login_context(settings, use_proxy=use_proxy)
+	except Exception as exc:
+		# DISPLAY can still point at a dead Xvfb. Only translate display-specific launch
+		# failures; unrelated crashes must retain their original diagnostics.
+		if not settings.headless and any(marker in str(exc) for marker in (
+			'Missing X server or $DISPLAY', 'without having a XServer running',
+		)):
+			raise BrowserDisplayError(_DISPLAY_UNAVAILABLE) from exc
+		raise
+
+
+async def _launch_login_context(settings: BrowserLoginSettings, *, use_proxy: bool = False) -> BrowserContext:
 	_ensure_binary_path(settings)
 
 	launch_kwargs: dict = {

@@ -1,0 +1,2 @@
+# Container entrypoints must remain executable by POSIX shells after a Windows checkout.
+*.sh text eol=lf
